@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.Callable;
 
 public class MainActivity extends FlutterActivity {
-    private static final int FILES = 7301, FOLDER = 7302;
+    private static final int FILES = 7301, FOLDER = 7302, SINGLE_FILE = 7303;
     private MusicCatalog db;
     private ListenableFuture<MediaController> connection;
     private MediaController controller;
@@ -134,15 +134,21 @@ public class MainActivity extends FlutterActivity {
                 case "refresh":
                     background(result, () -> db.refresh());
                     break;
+                case "singleFile":
                 case "files":
                 case "folder":
                     if (pending != null) { result.error("busy","Dosya seçimi zaten açık.",null); return; }
                     boolean tree = call.method.equals("folder");
                     Intent intent = new Intent(tree ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT);
-                    if (!tree) intent.setType("audio/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                    boolean multiple = call.method.equals("files");
+                    if (!tree) {
+                        intent.setType("audio/*").addCategory(Intent.CATEGORY_OPENABLE)
+                            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+                    }
+                    int requestCode = tree ? FOLDER : (multiple ? FILES : SINGLE_FILE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                     pending = result;
-                    try { startActivityForResult(intent,tree ? FOLDER : FILES); }
+                    try { startActivityForResult(intent, requestCode); }
                     catch (RuntimeException e) { pending=null; result.error("picker","Dosya seçici açılamadı.",null); }
                     break;
                 default: result.notImplemented();
@@ -157,6 +163,10 @@ public class MainActivity extends FlutterActivity {
                 if (result != null) runOnUiThread(() -> result.success(value));
             } catch (android.database.sqlite.SQLiteConstraintException duplicate) {
                 if (result != null) runOnUiThread(() -> result.error("duplicate","Bu liste adı zaten kullanılıyor.",null));
+            } catch (android.database.sqlite.SQLiteFullException full) {
+                if (result != null) runOnUiThread(() -> result.error("storage","Telefonun depolama alanı dolu.",null));
+            } catch (android.database.sqlite.SQLiteException e) {
+                if (result != null) runOnUiThread(() -> result.error("database","Müzik kütüphanesi okunamadı veya kaydedilemedi.",null));
             } catch (Exception e) {
                 if (result != null) runOnUiThread(() -> result.error("library","Kaynağa erişilemedi. Dosyayı veya klasörü yeniden seç.",null));
             }
@@ -165,11 +175,11 @@ public class MainActivity extends FlutterActivity {
 
     @Override protected void onActivityResult(int request,int status,Intent data) {
         super.onActivityResult(request,status,data);
-        if (request != FILES && request != FOLDER) return;
+        if (request != FILES && request != FOLDER && request != SINGLE_FILE) return;
         MethodChannel.Result result = pending;
         pending = null;
         if (status != Activity.RESULT_OK || data == null) {
-            if (result != null) result.success(0);
+            if (result != null) result.success(null);
             return;
         }
         Set<Uri> selected = new LinkedHashSet<>();
@@ -178,16 +188,31 @@ public class MainActivity extends FlutterActivity {
             Uri uri=data.getClipData().getItemAt(i).getUri();
             if (uri!=null) selected.add(uri);
         }
+        if (selected.isEmpty() || (request != FILES && selected.size() != 1)) {
+            if (result != null) result.error("selection", request == FOLDER ?
+                "Bir müzik klasörü seç." : "Ses dosyası seçilemedi.", null);
+            return;
+        }
         background(result, () -> {
-            int failures=0;
+            MusicCatalog.Report report = new MusicCatalog.Report();
             for (Uri uri : selected) {
+                if (!"content".equals(uri.getScheme())) {
+                    report.fail("Android dosya seçicisinden bir müzik kaynağı seç.");
+                    continue;
+                }
+                boolean temporary = false;
                 try {
-                    getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    db.remember(uri,request == FOLDER);
-                    db.scan(uri,request == FOLDER);
-                } catch (RuntimeException ignored) { failures++; }
+                    getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException | IllegalArgumentException e) {
+                    // Some providers grant read access for this session only.
+                    temporary = true;
+                }
+                int before = report.songs;
+                db.scan(uri, request == FOLDER, report);
+                if (temporary && report.songs > before)
+                    report.temporary = true;
             }
-            return failures;
+            return report.result();
         });
     }
 }

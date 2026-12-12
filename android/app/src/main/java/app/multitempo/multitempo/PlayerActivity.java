@@ -83,7 +83,7 @@ public final class PlayerActivity extends Activity {
             finish();
         });
         LinearLayout navigation = new LinearLayout(this);
-        navigation.addView(back);
+        navigation.addView(back, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Button queue = new Button(this);
         queue.setText("Kuyruk");
         queue.setOnClickListener(v -> showQueue());
@@ -97,9 +97,16 @@ public final class PlayerActivity extends Activity {
             else android.widget.Toast.makeText(this, "Oynatıcı bağlantısı bekleniyor.", android.widget.Toast.LENGTH_SHORT).show();
         });
         navigation.addView(sound);
+        for (Button button : new Button[]{back, queue, sound}) {
+            button.setAllCaps(false);
+            button.setMinWidth(0);
+            button.setMinimumWidth(0);
+        }
         layout.addView(navigation);
         status = new TextView(this);
         status.setTextSize(22);
+        status.setMaxLines(2);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         status.setText(getIntent().getData() == null ? "Oynatıcı" : getIntent().getStringExtra("title"));
         layout.addView(status);
         artwork = new android.widget.ImageView(this);

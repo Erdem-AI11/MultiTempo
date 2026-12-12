@@ -109,7 +109,12 @@ public final class PlaybackService extends MediaSessionService {
                 if (!source.isPlaying() || current.mediaId.equals(lastPlayed)) return;
                 String uri = current.mediaId;
                 lastPlayed = uri;
-                MusicCatalog.worker.execute(() -> catalog.recordPlay(uri));
+                MusicCatalog.worker.execute(() -> {
+                    try { catalog.recordPlay(uri); }
+                    catch (android.database.sqlite.SQLiteException error) {
+                        android.util.Log.w("MultiTempo", "Dinleme geçmişi kaydedilemedi.");
+                    }
+                });
             }
         });
         Intent openPlayer = new Intent(this, PlayerActivity.class)

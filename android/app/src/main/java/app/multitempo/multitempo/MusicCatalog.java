@@ -138,62 +138,147 @@ final class MusicCatalog extends SQLiteOpenHelper {
         getWritableDatabase().execSQL("INSERT OR IGNORE INTO sources VALUES (?,?)", new Object[]{uri.toString(), tree ? 1 : 0});
     }
 
-    int refresh() {
-        int failures = 0;
-        try (Cursor roots = getReadableDatabase().rawQuery("SELECT uri,tree FROM sources", null)) {
-            while (roots.moveToNext()) {
-                Uri uri = Uri.parse(roots.getString(0));
-                try { scan(uri, roots.getInt(1) != 0); }
-                catch (RuntimeException e) { failures++; }
-            }
+    static final class Report {
+        int songs, failures;
+        boolean temporary;
+        String firstTitle, warning;
+
+        void fail(String reason) {
+            failures++;
+            if (warning == null) warning = reason;
         }
-        return failures;
+
+        void add(String title) {
+            if (firstTitle == null) firstTitle = title;
+            songs++;
+        }
+
+        Map<String,Object> result() {
+            Map<String,Object> result = new HashMap<>();
+            result.put("temporary", temporary);
+            result.put("songs", songs);
+            result.put("failures", failures);
+            result.put("warning", warning);
+            result.put("title", firstTitle);
+            return result;
+        }
+    }
+
+    Map<String,Object> refresh() {
+        Report report = new Report();
+        Map<String,Boolean> roots = new LinkedHashMap<>();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT uri,tree FROM sources", null)) {
+            while (c.moveToNext()) roots.put(c.getString(0), c.getInt(1) != 0);
+        }
+        for (Map.Entry<String,Boolean> root : roots.entrySet())
+            scan(Uri.parse(root.getKey()), root.getValue(), report);
+        return report.result();
     }
 
     private Cursor query(Uri uri) {
-        Cursor c = resolver.query(uri, columns, null, null, null);
+        Cursor c;
+        try {
+            c = resolver.query(uri, columns, null, null, null);
+        } catch (IllegalArgumentException unsupportedProjection) {
+            c = resolver.query(uri, null, null, null, null);
+        }
         if (c == null) throw new IllegalStateException("Dosya sağlayıcısı yanıt vermedi.");
         return c;
     }
 
-    void scan(Uri source, boolean tree) {
+    private static String column(Cursor row, String name) {
+        int i = row.getColumnIndex(name);
+        return i < 0 || row.isNull(i) ? null : row.getString(i);
+    }
+
+    private static void scanError(Report report, RuntimeException failure) {
+        if (failure instanceof SQLiteException) throw failure;
+        if (failure instanceof SecurityException)
+            report.fail("Okuma izni yok. Dosyayı veya klasörü yeniden seç.");
+        else
+            report.fail("Bazı öğeler okunamadı. Kaynağın erişilebilir olduğunu kontrol et.");
+    }
+
+    void scan(Uri source, boolean tree, Report report) {
         SQLiteDatabase db = getWritableDatabase();
+        int previousFailures = report.failures;
+        int previousSongs = report.songs;
+        Set<String> found = new HashSet<>();
+        if (tree) {
+            ArrayDeque<String> folders = new ArrayDeque<>();
+            Set<String> seen = new HashSet<>();
+            try {
+                folders.add(DocumentsContract.getTreeDocumentId(source));
+            } catch (RuntimeException e) {
+                scanError(report, e);
+                return;
+            }
+            while (!folders.isEmpty()) {
+                String parent = folders.removeFirst();
+                if (!seen.add(parent)) continue;
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(source, parent);
+                try (Cursor c = query(children)) {
+                    while (c.moveToNext()) {
+                        try {
+                            String id = column(c, Document.COLUMN_DOCUMENT_ID);
+                            if (id == null || id.isEmpty()) {
+                                report.fail("Dosya sağlayıcısı bir öğenin kimliğini vermedi.");
+                                continue;
+                            }
+                            if (Document.MIME_TYPE_DIR.equals(column(c, Document.COLUMN_MIME_TYPE))) {
+                                folders.add(id);
+                            } else {
+                                index(db, source, DocumentsContract.buildDocumentUriUsingTree(source,id),
+                                    c, found, report);
+                            }
+                        } catch (RuntimeException e) { scanError(report, e); }
+                    }
+                    android.os.Bundle extras = c.getExtras();
+                    if (extras != null && extras.getBoolean(DocumentsContract.EXTRA_LOADING))
+                        report.fail("Klasör hâlâ yükleniyor. Yükleme bitince yeniden tara.");
+                    if (extras != null && extras.getString(DocumentsContract.EXTRA_ERROR) != null)
+                        report.fail("Dosya sağlayıcısı klasörü tam olarak listeleyemedi.");
+                } catch (RuntimeException e) { scanError(report, e); }
+            }
+        } else {
+            try (Cursor c = query(source)) {
+                if (!c.moveToFirst()) report.fail("Dosya bulunamadı. Yeniden seç.");
+                else if (!index(db, source, source, c, found, report))
+                    report.fail("Desteklenen bir ses dosyası seç.");
+            } catch (RuntimeException e) { scanError(report, e); }
+        }
+
+        // An incomplete listing cannot prove that a previously indexed track was removed.
+        boolean complete = previousFailures == report.failures;
+        if (!complete && report.songs == previousSongs) return;
         db.beginTransaction();
         try {
-            db.execSQL("UPDATE locations SET available=0 WHERE source=?", new Object[]{source.toString()});
-            if (tree) {
-                ArrayDeque<String> folders = new ArrayDeque<>();
-                HashSet<String> seen = new HashSet<>();
-                folders.add(DocumentsContract.getTreeDocumentId(source));
-                while (!folders.isEmpty()) {
-                    String parent = folders.removeFirst();
-                    if (!seen.add(parent)) continue;
-                    Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(source, parent);
-                    try (Cursor c = query(children)) {
-                        while (c.moveToNext()) {
-                            String id = c.getString(0);
-                            if (Document.MIME_TYPE_DIR.equals(c.getString(2))) folders.add(id);
-                            else index(db, source, DocumentsContract.buildDocumentUriUsingTree(source,id), c);
-                        }
-                        if (c.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING)) throw new IllegalStateException("Klasör hâlâ yükleniyor.");
-                    }
+            remember(source, tree);
+            if (complete) {
+                List<String> missing = new ArrayList<>();
+                String[] args = {source.toString()};
+                try (Cursor c = db.rawQuery("SELECT track FROM locations WHERE source=? AND available=1", args)) {
+                    while (c.moveToNext()) if (!found.contains(c.getString(0))) missing.add(c.getString(0));
                 }
-            } else {
-                try (Cursor c = query(source)) {
-                    if (c.moveToFirst()) index(db, source, source, c);
-                }
+                for (String id : missing) db.execSQL(
+                    "UPDATE locations SET available=0 WHERE source=? AND track=?", new Object[]{source.toString(), id});
             }
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
     }
 
-    private void index(SQLiteDatabase db, Uri source, Uri uri, Cursor row) {
-        String name = row.getString(1);
-        if (name == null) name = "Adsız parça";
-        String mime = row.getString(2);
-        if (!(mime != null && mime.startsWith("audio/")) &&
-            !name.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|m4a|aac|flac|wav|ogg|opus|oga)")) return;
-        String id = new Uri.Builder().scheme("content").authority(uri.getAuthority()).appendPath(row.getString(0)).build().toString();
+    private boolean index(SQLiteDatabase db, Uri source, Uri uri, Cursor row,
+                          Set<String> found, Report report) {
+        String name = column(row, Document.COLUMN_DISPLAY_NAME);
+        if (name == null || name.trim().isEmpty()) name = "Adsız parça";
+        String mime = column(row, Document.COLUMN_MIME_TYPE);
+        if (mime == null && source.equals(uri)) {
+            try { mime = resolver.getType(uri); } catch (IllegalArgumentException ignored) {}
+        }
+        if (!(mime != null && mime.toLowerCase(Locale.ROOT).startsWith("audio/")) &&
+            !name.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|m4a|aac|flac|wav|ogg|opus|oga|amr|mka|aiff|mid|midi)")) return false;
+        String id = favoriteKey(uri.toString());
+        if (found.contains(id)) return true;
         ContentValues values = new ContentValues();
         values.put("id", id);
         values.put("title", name);
@@ -211,8 +296,16 @@ final class MusicCatalog extends SQLiteOpenHelper {
           catch (RuntimeException | IOException ignored) { /* Keep display name for untagged files. */ }
         finally { try { media.release(); } catch (IOException ignored) {} }
         values.put("search_text", searchText(values.getAsString("title"), values.getAsString("artist"), values.getAsString("album")));
-        db.insertWithOnConflict("tracks", null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        db.execSQL("INSERT OR REPLACE INTO locations VALUES (?,?,?,1)", new Object[]{source.toString(),id,uri.toString()});
+        db.beginTransaction();
+        try {
+            if (db.insertWithOnConflict("tracks", null, values, SQLiteDatabase.CONFLICT_REPLACE) == -1)
+                throw new SQLiteException("Şarkı kaydedilemedi.");
+            db.execSQL("INSERT OR REPLACE INTO locations VALUES (?,?,?,1)", new Object[]{source.toString(),id,uri.toString()});
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        found.add(id);
+        report.add(values.getAsString("title"));
+        return true;
     }
 
     private String thumbnail(String id, byte[] data) throws IOException {

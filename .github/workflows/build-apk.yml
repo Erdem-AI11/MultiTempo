@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
@@ -27,16 +28,28 @@ jobs:
 
       - run: flutter build apk --debug
 
-      - name: Derlenen APK'yı adlandır
-        run: cp build/app/outputs/flutter-apk/app-debug.apk MultiTempo-debug.apk
+      - name: APK'yı adlandır ve sürüm notlarını hazırla
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$IS_TAG" = "true" ]; then
+            cp build/app/outputs/flutter-apk/app-debug.apk "MultiTempo-$TAG.apk"
+            awk -v v="## ${TAG#v} " 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+            printf '\nAPK debug imzalıdır; ilk kurulumda Android bilinmeyen kaynak izni ister.\n' >> notes.md
+          else
+            cp build/app/outputs/flutter-apk/app-debug.apk MultiTempo-debug.apk
+            echo "Otomatik derlenen en güncel debug APK. Yalnızca test amaçlıdır, imzalı yayın sürümü değildir." > notes.md
+          fi
 
       - name: Yayını oluştur/güncelle
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest-debug
-          name: MultiTempo - son derleme (debug)
-          body: Otomatik derlenen en güncel debug APK. Yalnızca test amaçlıdır, imzalı yayın sürümü değildir.
-          files: MultiTempo-debug.apk
-          prerelease: true
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'latest-debug' }}
+          name: ${{ github.ref_type == 'tag' && format('MultiTempo {0}', github.ref_name) || 'MultiTempo - son derleme (debug)' }}
+          body_path: notes.md
+          files: MultiTempo-*.apk
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

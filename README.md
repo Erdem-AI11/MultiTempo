@@ -1,4 +1,4 @@
-# MultiTempo 1.0.0-rc.1
+# MultiTempo 1.0.0-rc.2
 
 Android 9 ve üzeri için çevrimdışı müzik oynatıcı. Bu paket yayın adayı kaynak kodudur. Android derlemesi ve cihaz kabulü bekliyor.
 
